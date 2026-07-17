@@ -1,0 +1,163 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>PocketSAT — on-device land-use classifier</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
+<style>
+  :root{ --slate:#1E293B; --mute:#475569; --teal:#256375; --card:#F8FAFC; --border:#E2E8F0; }
+  *{box-sizing:border-box; -webkit-tap-highlight-color:transparent;}
+  body{margin:0; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;
+       color:var(--slate); background:#fff; padding:16px; max-width:560px; margin:0 auto;}
+  header{margin-bottom:8px;}
+  .eyebrow{color:var(--teal); font-weight:700; font-size:12px; letter-spacing:.06em;}
+  h1{margin:2px 0 2px; font-size:30px;} h1 .sat{color:var(--teal);}
+  .tag{color:var(--mute); font-size:14px; margin-bottom:14px;}
+  #status{font-size:13px; color:var(--mute); margin:6px 0 14px; min-height:18px;}
+  .preview{width:100%; aspect-ratio:1/1; border:1px solid var(--border); border-radius:14px;
+           background:var(--card); object-fit:contain; display:block;}
+  .row{display:flex; gap:10px; margin:12px 0;}
+  .btn{flex:1; border:0; border-radius:12px; padding:14px 10px; font-size:15px; font-weight:700;
+       background:var(--teal); color:#fff; cursor:pointer;}
+  .btn.sec{background:#fff; color:var(--teal); border:1.5px solid var(--teal);}
+  .btn:active{opacity:.8;}
+  input[type=file]{display:none;}
+  .samples-title{font-size:12px; font-weight:700; color:var(--mute); text-transform:uppercase; letter-spacing:.05em; margin:16px 0 8px;}
+  .samples{display:grid; grid-template-columns:repeat(5,1fr); gap:8px;}
+  .samples img{width:100%; aspect-ratio:1/1; object-fit:cover; border-radius:10px; border:2px solid transparent; cursor:pointer;}
+  .samples img:active{border-color:var(--teal);}
+  .results{margin-top:16px;}
+  .bar{margin:7px 0;}
+  .bar .lab{display:flex; justify-content:space-between; font-size:14px; margin-bottom:3px;}
+  .bar .lab .pct{color:var(--mute); font-variant-numeric:tabular-nums;}
+  .track{height:9px; background:var(--card); border:1px solid var(--border); border-radius:6px; overflow:hidden;}
+  .fill{height:100%; background:var(--teal); width:0; transition:width .35s ease;}
+  .top .lab{font-weight:800;} .top .fill{background:#0E7C7B;}
+  footer{margin-top:22px; font-size:12px; color:var(--mute);}
+  .pill{display:inline-block; background:var(--card); border:1px solid var(--border); border-radius:999px;
+        padding:3px 10px; font-size:12px; color:var(--mute); margin-top:6px;}
+</style>
+</head>
+<body>
+<header>
+  <div class="eyebrow">GEOSPATIAL · EDGE AI · RUNS ON YOUR PHONE</div>
+  <h1>Pocket<span class="sat">SAT</span></h1>
+  <div class="tag">A 2.5&nbsp;MB land-use classifier running fully on-device. Tap a sample tile or upload an aerial image.</div>
+</header>
+
+<div id="status">Loading model…</div>
+
+<img id="preview" class="preview" alt="selected image">
+
+<div class="row">
+  <button class="btn" onclick="document.getElementById('file').click()">Upload / take photo</button>
+  <button class="btn sec" id="camBtn">Use camera</button>
+</div>
+<input type="file" id="file" accept="image/*" capture="environment">
+
+<div class="samples-title">Sample EuroSAT tiles — tap to classify</div>
+<div class="samples" id="samples"></div>
+
+<div class="results" id="results"></div>
+
+<video id="video" playsinline autoplay style="display:none; width:100%; border-radius:14px; margin-top:12px;"></video>
+<button class="btn" id="shootBtn" style="display:none; margin-top:10px;">Capture &amp; classify</button>
+
+<footer>
+  Model: MobileNetV2, dynamic INT8, 2.5&nbsp;MB · runs in your browser via TensorFlow Lite (WebAssembly) — no server, no upload of your image.
+  <div class="pill">Best results on top-down aerial / satellite imagery (e.g. a Google Maps satellite screenshot).</div>
+</footer>
+
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.17.0/dist/tf.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs-tflite@0.0.1-alpha.10/dist/tf-tflite.min.js"></script>
+<script>
+const CLASSES = ['AnnualCrop','Forest','HerbaceousVegetation','Highway','Industrial',
+                 'Pasture','PermanentCrop','Residential','River','SeaLake'];
+const IMG = 96;                       // model input size
+const statusEl = document.getElementById('status');
+const preview  = document.getElementById('preview');
+const results  = document.getElementById('results');
+let model = null;
+
+// tfjs-tflite fetches its wasm from the CDN matching the script above
+tflite.setWasmPath('https://cdn.jsdelivr.net/npm/@tensorflow/tfjs-tflite@0.0.1-alpha.10/dist/');
+
+async function init(){
+  try{
+    model = await tflite.loadTFLiteModel('eurosat_deploy.tflite');
+    statusEl.textContent = 'Model ready ✓  — pick an image.';
+  }catch(e){
+    statusEl.textContent = 'Could not load model: ' + e.message;
+    console.error(e);
+  }
+}
+init();
+
+// Build the sample strip
+const samplesEl = document.getElementById('samples');
+CLASSES.forEach(c=>{
+  const im = document.createElement('img');
+  im.src = 'samples/'+c+'.jpg'; im.alt = c; im.title = c;
+  im.onclick = ()=>{ preview.src = im.src; classify(im); };
+  samplesEl.appendChild(im);
+});
+
+// File upload / camera-roll
+document.getElementById('file').addEventListener('change', ev=>{
+  const f = ev.target.files[0]; if(!f) return;
+  const url = URL.createObjectURL(f);
+  preview.onload = ()=> classify(preview);
+  preview.src = url;
+});
+
+// Preprocess exactly like training: resize to 96x96, scale pixels to [-1, 1]
+function preprocess(imgEl){
+  return tf.tidy(()=>{
+    let t = tf.browser.fromPixels(imgEl).toFloat();
+    t = tf.image.resizeBilinear(t, [IMG, IMG]);
+    t = t.div(127.5).sub(1);          // [0,255] -> [-1,1]  (MobileNetV2 preprocessing)
+    return t.expandDims(0);           // [1,96,96,3]
+  });
+}
+
+async function classify(imgEl){
+  if(!model){ statusEl.textContent='Model still loading…'; return; }
+  statusEl.textContent='Classifying…';
+  const x = preprocess(imgEl);
+  const out = model.predict(x);
+  const probs = Array.from(await out.data());
+  tf.dispose([x, out]);
+  render(probs);
+  statusEl.textContent='Done ✓';
+}
+
+function render(probs){
+  const ranked = probs.map((p,i)=>({name:CLASSES[i], p}))
+                      .sort((a,b)=> b.p - a.p).slice(0,5);
+  results.innerHTML = '';
+  ranked.forEach((r,idx)=>{
+    const d = document.createElement('div');
+    d.className = 'bar' + (idx===0 ? ' top' : '');
+    d.innerHTML = '<div class="lab"><span>'+r.name+'</span><span class="pct">'+(r.p*100).toFixed(1)+'%</span></div>'+
+                  '<div class="track"><div class="fill" style="width:'+(r.p*100).toFixed(1)+'%"></div></div>';
+    results.appendChild(d);
+  });
+}
+
+// Optional live camera (satellite model, so aim at aerial imagery on a screen)
+const video=document.getElementById('video'), camBtn=document.getElementById('camBtn'), shootBtn=document.getElementById('shootBtn');
+camBtn.addEventListener('click', async ()=>{
+  try{
+    const stream = await navigator.mediaDevices.getUserMedia({video:{facingMode:'environment'}});
+    video.srcObject = stream; video.style.display='block'; shootBtn.style.display='block';
+    statusEl.textContent='Camera on — aim at aerial imagery, then capture.';
+  }catch(e){ alert('Camera unavailable: '+e.message+'\n(Needs HTTPS and permission.)'); }
+});
+shootBtn.addEventListener('click', ()=>{
+  const c=document.createElement('canvas'); c.width=video.videoWidth; c.height=video.videoHeight;
+  c.getContext('2d').drawImage(video,0,0,c.width,c.height);
+  preview.src = c.toDataURL('image/jpeg'); classify(c);
+});
+</script>
+</body>
+</html>
